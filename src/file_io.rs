@@ -21,6 +21,7 @@ const APP_NAME: &str = "viewskater-egui";
 
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jxl", "png", "apng", "bmp", "webp", "gif", "tiff", "tif", "qoi", "tga",
+    "heic", "heif", "hif",
 ];
 const ANIMATION_CAPABLE_EXTENSIONS: &[&str] = &["gif", "png", "apng", "webp"];
 
@@ -171,6 +172,7 @@ fn compare_extensions(a: &Path, b: &Path) -> Ordering {
 fn ensure_image_decoders_registered() {
     REGISTER_IMAGE_DECODERS.call_once(|| {
         jxl_oxide::integration::register_image_decoding_hook();
+        heifer::image_crate::register_image_decoder_hooks();
     });
 }
 
@@ -287,10 +289,10 @@ fn decode_raw_into(path: &Path, record: &mut MetadataRecord) -> ImageResult<(Dyn
 
 /// The turn the file's EXIF orientation tag asks for. The built-in
 /// decoders return the pixels as the file stores them. A format without
-/// an `ImageFormat` is decoded by jxl-oxide, which has already turned the
-/// pixels by the orientation in the JXL codestream. In a JXL file that
-/// one counts and the tag in the Exif box does not, so the tag is not
-/// applied on top.
+/// an `ImageFormat` is decoded by jxl-oxide or heifer, which have already
+/// turned the pixels by the orientation in the JXL codestream or the HEIF
+/// container. In these files that one counts and the tag in the EXIF block
+/// does not, so the tag is not applied on top.
 fn exif_orientation(decoder: &mut impl ImageDecoder, format: Option<ImageFormat>) -> Orientation {
     if format.is_none() {
         return Orientation::NoTransforms;
@@ -354,7 +356,7 @@ fn exif_if_chunks_reach_iend(tail: &[u8], first: usize) -> Option<&[u8]> {
 }
 
 /// The container format for the File section. Formats decoded through a
-/// hook (JXL) have no `ImageFormat`, so the extension names them.
+/// hook (JXL, HEIC) have no `ImageFormat`, so the extension names them.
 fn format_name(format: Option<ImageFormat>, path: &Path) -> Option<String> {
     let name = match format {
         Some(ImageFormat::Jpeg) => "JPEG",
@@ -683,6 +685,65 @@ mod tests {
         assert_eq!(loaded.orientation, Orientation::NoTransforms);
         let shown = crate::decode::image_to_color_image(loaded.image.unwrap(), loaded.orientation);
         assert_eq!(shown.size, [3, 2]);
+    }
+
+    /// A HEIC file, red on the left and blue on the right, whose EXIF block
+    /// asks for a quarter turn.
+    fn heic_with_exif_turn() -> Vec<u8> {
+        use image::{ExtendedColorType, ImageEncoder};
+
+        let pixels: Vec<u8> = (0..64 * 32)
+            .flat_map(|i| if i % 64 < 32 { [255, 0, 0] } else { [0, 0, 255] })
+            .collect();
+        let mut heic = Vec::new();
+        let mut encoder = heifer::image_crate::HeifEncoder::new(&mut heic);
+        encoder.set_exif_metadata(exif_with_orientation(1)).unwrap();
+        encoder.write_image(&pixels, 64, 32, ExtendedColorType::Rgb8).unwrap();
+
+        // The encoder only writes the tag for upright pixels.
+        let upright = exif_with_orientation(1);
+        let at = heic.windows(upright.len()).position(|w| w == upright).unwrap();
+        heic[at..at + upright.len()].copy_from_slice(&exif_with_orientation(6));
+        heic
+    }
+
+    /// A HEIC file is turned by its container only. The EXIF tag, which an
+    /// iPhone writes as well, is shown in the panel but not applied.
+    #[test]
+    fn heic_file_is_not_turned_by_the_exif_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["IMG_0001.HEIC", "photo.heif", "photo.hif"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, heic_with_exif_turn()).unwrap();
+
+            assert!(is_supported_image(&path));
+            let loaded = load_image(&path);
+            assert_eq!(loaded.orientation, Orientation::NoTransforms);
+            let ExifData::Present(exif) = &loaded.record.exif else {
+                panic!("{:?}", loaded.record.exif);
+            };
+            assert_eq!(exif.orientation.as_deref(), Some("Rotate 90° CW"));
+            let shown = crate::decode::image_to_color_image(loaded.image.unwrap(), loaded.orientation);
+            assert_eq!(shown.size, [64, 32]);
+            let (left, right) = (shown[(8, 16)], shown[(56, 16)]);
+            assert!(left.r() > 240 && left.b() < 15, "{left:?}");
+            assert!(right.b() > 240 && right.r() < 15, "{right:?}");
+        }
+    }
+
+    /// A cut file is an error that still has its file facts.
+    #[test]
+    fn damaged_heic_file_fails_with_a_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.heic");
+        let heic = heic_with_exif_turn();
+        for len in [0, 16, heic.len() / 2] {
+            std::fs::write(&path, &heic[..len]).unwrap();
+            let loaded = load_image(&path);
+            assert!(loaded.image.is_err(), "{len}");
+            assert_eq!(loaded.record.format.as_deref(), Some("HEIC"));
+            assert_eq!(loaded.record.file_size, Some(len as u64));
+        }
     }
 
     /// A RAW file shows its embedded JPEG, turned by the RAW file's own
